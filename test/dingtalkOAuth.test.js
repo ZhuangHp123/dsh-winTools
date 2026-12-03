@@ -230,23 +230,100 @@ test('OAuth 管理器：token 过期时用 refresh_token 自动续期', async ()
   assert.equal(saved.at(-1).refreshToken, 'rt'); // 服务端没给新的，保留旧的
 });
 
-test('OAuth 管理器：refresh 也失败时返回 null（触发重新登录）', async () => {
+test('OAuth 管理器：refresh 被服务端拒绝（4xx）时清 token，交回重新登录', async () => {
   const fetch = recordingFetch((url) => {
     if (url.endsWith('/.well-known/oauth-authorization-server')) return response(WIRE_META);
     return response({ error: 'invalid_grant' }, { status: 400 });
   });
+  const saved = [];
   const manager = createOAuthManager({
     mcpUrl: 'https://mcp-gw.example/x',
     fetch,
-    store: { load: async () => ({ clientId: 'c', accessToken: 'old', refreshToken: 'rt', expiresAt: 0 }) },
+    store: {
+      load: async () => ({ clientId: 'c', accessToken: 'old', refreshToken: 'rt', expiresAt: 0 }),
+      save: async (data) => saved.push({ ...data }),
+    },
     openBrowser: async () => {
       throw new Error('不该打开浏览器');
     },
   });
   await manager.load();
-  // currentToken 不会自动弹登录（那是 onUnauthorized 的职责），只报告"没有可用 token"。
+  // currentToken 不会自动弹登录，只报告"没有可用 token"（重新授权由托盘显式发起）。
   assert.equal(await manager.currentToken(), null);
   assert.equal(manager.loggedIn, false);
+  // invalid_grant 是明确拒绝：清空的 token 要落盘，别留着死 token 反复重试。
+  assert.equal(manager._state().refreshToken, null);
+  assert.equal(saved.at(-1)?.refreshToken, null);
+});
+
+test('OAuth 管理器：refresh 遇到网络抖动不清 token，恢复后自动刷新', async () => {
+  let tokenAttempts = 0;
+  const fetch = recordingFetch((url) => {
+    if (url.endsWith('/.well-known/oauth-authorization-server')) return response(WIRE_META);
+    tokenAttempts += 1;
+    if (tokenAttempts === 1) throw new Error('fetch failed'); // 断网
+    return response({ access_token: 'at2', refresh_token: 'rt2', expires_in: 3600 });
+  });
+  const saved = [];
+  const manager = createOAuthManager({
+    mcpUrl: 'https://mcp-gw.example/x',
+    authServer: 'https://as.example',
+    fetch,
+    store: {
+      load: async () => ({ clientId: 'c', accessToken: 'old', refreshToken: 'rt', expiresAt: 0 }),
+      save: async (data) => saved.push({ ...data }),
+    },
+    openBrowser: async () => {
+      throw new Error('不该打开浏览器');
+    },
+  });
+  await manager.load();
+
+  assert.equal(await manager.currentToken(), null); // 这一次没刷成
+  // 断网不是作废的证据：refresh_token 必须保留，也不能把"已登出"写盘。
+  assert.equal(manager._state().refreshToken, 'rt');
+  assert.equal(saved.length, 0);
+
+  assert.equal(await manager.currentToken(), 'at2'); // 网络恢复后静默刷上
+  assert.equal(saved.at(-1)?.refreshToken, 'rt2');
+});
+
+test('OAuth 管理器：重新登录时重新注册客户端（回调端口每次不同）', async () => {
+  let redirected = null;
+  const fetch = recordingFetch((url) => {
+    if (url.endsWith('/.well-known/oauth-authorization-server')) return response(WIRE_META);
+    if (url === ENDPOINTS.registrationEndpoint) {
+      return response({ client_id: 'new-cid', client_secret: 'new-sec' }, { status: 201 });
+    }
+    if (url === ENDPOINTS.tokenEndpoint) return response({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 });
+    return response('', { status: 404 });
+  });
+  const manager = createOAuthManager({
+    mcpUrl: 'https://mcp-gw.example/x',
+    authServer: 'https://as.example',
+    fetch,
+    // 旧 clientId 还留在缓存里：但它注册时的回调端口早已失效，不能复用。
+    store: {
+      load: async () => ({ clientId: 'stale-cid', clientSecret: 'stale-sec', accessToken: null, refreshToken: null, expiresAt: 0 }),
+      save: async () => true,
+    },
+    openBrowser: async (uri) => {
+      redirected = new URL(uri);
+      const redirectUri = redirected.searchParams.get('redirect_uri');
+      const state = redirected.searchParams.get('state');
+      await globalThis.fetch(`${redirectUri}?code=c&state=${state}`);
+    },
+  });
+  await manager.load();
+
+  assert.equal(await manager.getToken(), 'at');
+  // 授权 URL 用新注册的 client_id；注册时登记的就是本次的回调地址。
+  assert.equal(redirected.searchParams.get('client_id'), 'new-cid');
+  const regCall = fetch.calls.find((call) => call.url === ENDPOINTS.registrationEndpoint);
+  assert.ok(regCall, '应该调用了动态注册');
+  const regBody = JSON.parse(regCall.init.body);
+  assert.equal(regBody.redirect_uris[0], redirected.searchParams.get('redirect_uri'));
+  assert.equal(manager._state().clientId, 'new-cid');
 });
 
 test('OAuth 管理器：完整登录流程（注册 → 授权 → 换 token）', async () => {

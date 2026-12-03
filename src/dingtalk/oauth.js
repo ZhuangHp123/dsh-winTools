@@ -214,7 +214,10 @@ async function tokenRequest(tokenEndpoint, body, doFetch) {
   }
   if (!res.ok || !data.access_token) {
     const reason = data.error_description || data.error || text.slice(0, 200);
-    throw new Error(`获取 token 失败：HTTP ${res.status}${reason ? ` ${reason}` : ''}`);
+    const error = new Error(`获取 token 失败：HTTP ${res.status}${reason ? ` ${reason}` : ''}`);
+    // 带上状态码，currentToken 靠它区分"服务器拒绝"和"网络没通"。
+    error.status = res.status;
+    throw error;
   }
   const expiresIn = Number(data.expires_in);
   return {
@@ -282,10 +285,15 @@ function createOAuthManager(options = {}) {
       state = { ...state, ...fresh, refreshToken: fresh.refreshToken ?? state.refreshToken };
       await persist();
       return state.accessToken;
-    } catch {
-      // refresh_token 也废了，只能重新登录。
-      state = { ...state, accessToken: null, refreshToken: null, expiresAt: 0 };
-      await persist();
+    } catch (error) {
+      // 只有服务器明确拒绝（4xx，如 invalid_grant）才判定 refresh_token 作废；
+      // 断网、网关 5xx 这类暂时性失败保留 token，下次用到再刷新——
+      // 否则网络抖一下就得重新走一遍浏览器授权。
+      const status = Number(error?.status);
+      if (status >= 400 && status < 500) {
+        state = { ...state, accessToken: null, refreshToken: null, expiresAt: 0 };
+        await persist();
+      }
       return null;
     }
   }
@@ -297,13 +305,12 @@ function createOAuthManager(options = {}) {
       const eps = await ensureEndpoints();
       const server = await startLoopbackServer();
       try {
-        let clientId = state?.clientId;
-        let clientSecret = state?.clientSecret;
-        if (!clientId) {
-          const registered = await registerClient(eps.registrationEndpoint, server.redirectUri, { fetch: doFetch });
-          clientId = registered.clientId;
-          clientSecret = registered.clientSecret;
-        }
+        // 每次登录都重新做动态注册：回调端口每次随机，而钉钉的授权服务器
+        // 要求 redirect_uri 与注册时完全一致（不认 RFC 8252 的"回环任意端口"），
+        // 复用旧 clientId 会让授权页直接报 Redirect URI not registered。
+        const registered = await registerClient(eps.registrationEndpoint, server.redirectUri, { fetch: doFetch });
+        const clientId = registered.clientId;
+        const clientSecret = registered.clientSecret;
 
         const pkce = createPkce();
         const nonce = randomState();

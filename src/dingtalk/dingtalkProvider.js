@@ -201,10 +201,24 @@ function docToCandidate(doc, options = {}) {
   };
 }
 
-/** 把 OAuth 管理器变成 MCP 客户端的取 token / 401 重试钩子。 */
+/**
+ * 把 OAuth 管理器变成 MCP 客户端的取 token / 401 重试钩子。
+ *
+ * 只做静默刷新，绝不在这里调 oauth.login()：搜索发生在用户打字过程中，
+ * 自动弹浏览器授权页既打断输入又惹人烦。没 token 或 401 时让请求失败、
+ * 给出可操作的提示；重新授权只由托盘菜单显式发起。
+ */
 function oauthHooks(oauth) {
   if (!oauth) return {};
-  return { getToken: () => oauth.currentToken(), onUnauthorized: () => oauth.login() };
+  return {
+    getToken: async () => {
+      const token = await oauth.currentToken().catch(() => null);
+      if (!token) throw new Error('未登录或授权已过期，请右键托盘图标选择「登录钉钉」重新授权');
+      return token;
+    },
+    // 401 时再静默取一次（可能刚好过期、能自动刷新）；仍不行就让请求失败。
+    onUnauthorized: () => oauth.currentToken().catch(() => null),
+  };
 }
 
 /** 大小写不敏感的宽松匹配，供本地缓存过滤。 */

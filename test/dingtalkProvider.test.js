@@ -372,6 +372,65 @@ test('联系人 provider：网络失败把原因抛给引擎', async () => {
   );
 });
 
+test('联系人 provider：没 token 时不发请求、不弹登录，直接给出可操作提示', async () => {
+  let loginCalls = 0;
+  const provider = createContactProvider({
+    mcpUrl: 'https://mcp-gw.example/contacts',
+    openExternal: async () => {},
+    cache: { load: async () => null },
+    oauth: {
+      currentToken: async () => null,
+      login: async () => {
+        loginCalls += 1;
+        return 'at';
+      },
+    },
+    fetch: async () => {
+      throw new Error('没有 token 就不该发网络请求');
+    },
+  });
+  await provider.init();
+  // 搜索路径绝不能自动发起交互式登录——那会在用户打字时弹浏览器授权页。
+  await assert.rejects(
+    () => provider.search(['张'], { query: { keyword: '张', providerHint: 'dingtalk' } }),
+    /未登录或授权已过期.*登录钉钉/,
+  );
+  assert.equal(loginCalls, 0);
+});
+
+test('联系人 provider：401 时静默重取 token 重试，不发起交互式登录', async () => {
+  let loginCalls = 0;
+  let tokenCalls = 0;
+  const fetch = async () => ({
+    ok: false,
+    status: 401,
+    headers: { get: () => 'application/json' },
+    text: async () => '{"error":"expired"}',
+  });
+  const provider = createContactProvider({
+    mcpUrl: 'https://mcp-gw.example/contacts',
+    openExternal: async () => {},
+    cache: { load: async () => null },
+    oauth: {
+      currentToken: async () => {
+        tokenCalls += 1;
+        return 'at';
+      },
+      login: async () => {
+        loginCalls += 1;
+      },
+    },
+    fetch,
+  });
+  await provider.init();
+  await assert.rejects(
+    () => provider.search(['张'], { query: { keyword: '张', providerHint: 'dingtalk' } }),
+    /钉钉查询失败/,
+  );
+  assert.equal(loginCalls, 0);
+  assert.ok(tokenCalls >= 2); // 请求前取一次 + 401 后静默重取一次
+});
+
 test('联系人 provider：没配 URL 时不打网络也能用', async () => {
   const provider = createContactProvider({ openExternal: async () => {}, cache: { load: async () => null } });
   await provider.init();

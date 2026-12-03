@@ -797,6 +797,10 @@ function registerIpc() {
       return { ok: true, alreadyLoggedIn: pending.length === 0 };
     } catch (error) {
       return { ok: false, message: String(error?.message ?? error) };
+    } finally {
+      // 无论成败，别把「请在浏览器里完成授权…」留在状态栏。
+      setDingtalkNotice('');
+      sendStatus();
     }
   });
 
